@@ -11,12 +11,18 @@ Catatan:
 - Semua kolom dibaca sebagai teks (NIK tidak rusak jadi 3.3E+15).
 - Kolom GULA DARAH dan LP diabaikan. KEBUGARAN hanya dipakai kelas 4-6.
 - Kolom kosong tidak pernah diisi angka rekaan: dibiarkan kosong (dilewati saat input).
+- Tanggal lahir: format TIAP FILE dideteksi otomatis (hari/bulan/tahun atau bulan/hari/tahun),
+  jadi tiap sekolah boleh berbeda. Penentu: tanggal yang pasti (mis. 15/2/2018 atau 2/15/2018)
+  dan kecocokan dengan tanggal lahir di NIK. Untuk baris ambigu (mis. 4/1/2019) dipilih tafsir
+  yang cocok dengan NIK, bila tidak ada yang cocok dipakai format file. Format lain juga dibaca:
+  2018-02-15, 15 Februari 2018, 15-Feb-2018, dan nomor seri Excel (43146).
+  Paksa manual dengan:  --format-tanggal dmy   atau   --format-tanggal mdy
 """
 import argparse
 import csv
 import re
 import sys
-from datetime import datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 
 # ---------------- Konfigurasi kebijakan tim ----------------
@@ -46,14 +52,139 @@ def bersih(s):
     return re.sub(r"\s+", " ", (s or "").strip())
 
 
-def parse_tanggal(s):
+def tgl_nik(nik):
+    """(hari, bulan, tahun 2 digit) dari NIK; None bila NIK tidak 16 digit. Perempuan: hari + 40."""
+    if not re.fullmatch(r"\d{16}", nik or ""):
+        return None
+    dd, mm, yy = int(nik[6:8]), int(nik[8:10]), int(nik[10:12])
+    if dd > 40:
+        dd -= 40
+    return dd, mm, yy
+
+
+def buat_tanggal(tahun, bulan, hari):
+    try:
+        return date(tahun, bulan, hari)
+    except ValueError:
+        return None
+
+
+def tanggal_dari_nik(nik):
+    """Tanggal lahir menurut NIK (abad 20xx, untuk siswa SD); None bila tidak valid."""
+    t = tgl_nik(nik)
+    if not t:
+        return None
+    dd, mm, yy = t
+    return buat_tanggal(2000 + yy, mm, dd)
+
+
+NAMA_BULAN = {
+    "jan": 1, "januari": 1, "feb": 2, "februari": 2, "pebruari": 2, "mar": 3, "maret": 3,
+    "apr": 4, "april": 4, "mei": 5, "may": 5, "jun": 6, "juni": 6, "jul": 7, "juli": 7,
+    "agu": 8, "agt": 8, "agustus": 8, "aug": 8, "august": 8, "sep": 9, "sept": 9, "september": 9,
+    "okt": 10, "oct": 10, "oktober": 10, "october": 10, "nov": 11, "nop": 11, "nopember": 11,
+    "november": 11, "des": 12, "dec": 12, "desember": 12, "december": 12,
+}
+
+
+def tafsir_tanggal(s):
+    """Tafsirkan teks tanggal lahir.
+
+    Return None bila tidak dikenali, atau
+      ("pasti", tanggal, "dmy"|"mdy"|None)   -> hanya satu tafsir yang mungkin
+      ("ambigu", tanggal_bulan_hari, tanggal_hari_bulan)   -> mis. 4/1/2019
+    """
     s = bersih(s)
-    for fmt in ("%Y/%m/%d", "%Y-%m-%d", "%d/%m/%Y", "%d-%m-%Y"):
-        try:
-            return datetime.strptime(s, fmt).date()
-        except ValueError:
-            pass
+    s = re.sub(r"[ T]\d{1,2}:\d{2}(:\d{2})?.*$", "", s)      # buang jam ('2/15/2018 0:00')
+    if not s:
+        return None
+    if re.fullmatch(r"\d{5}(\.\d+)?", s):                    # nomor seri tanggal Excel
+        n = int(float(s))
+        if 30000 <= n <= 60000:
+            return ("pasti", date(1899, 12, 30) + timedelta(days=n), None)
+        return None
+    m = re.fullmatch(r"(\d{4})[/\-.](\d{1,2})[/\-.](\d{1,2})", s)       # tahun-bulan-hari
+    if m:
+        d = buat_tanggal(int(m.group(1)), int(m.group(2)), int(m.group(3)))
+        return ("pasti", d, None) if d else None
+    m = re.fullmatch(r"(\d{1,2})[ \-/.,]*([A-Za-z]+)\.?[ \-/.,]*(\d{2,4})", s)   # 15 Februari 2018
+    if m and m.group(2).lower() in NAMA_BULAN:
+        y = int(m.group(3))
+        y = y + 2000 if y < 100 else y
+        d = buat_tanggal(y, NAMA_BULAN[m.group(2).lower()], int(m.group(1)))
+        return ("pasti", d, None) if d else None
+    m = re.fullmatch(r"(\d{1,2})[/\-.](\d{1,2})[/\-.](\d{2,4})", s)
+    if not m:
+        return None
+    a, b, y = int(m.group(1)), int(m.group(2)), int(m.group(3))
+    y = y + 2000 if y < 100 else y
+    md = buat_tanggal(y, a, b)          # bulan/hari/tahun
+    dm = buat_tanggal(y, b, a)          # hari/bulan/tahun
+    if md and dm and md != dm:
+        return ("ambigu", md, dm)
+    if md and not dm:
+        return ("pasti", md, "mdy")
+    if dm and not md:
+        return ("pasti", dm, "dmy")
+    if md:
+        return ("pasti", md, None)      # hari = bulan (mis. 5/5/2018)
     return None
+
+
+def cocok_nik(tgl, nik):
+    t = tgl_nik(nik)
+    return bool(t) and (tgl.day, tgl.month, tgl.year % 100) == t
+
+
+def deteksi_format(data, paksa="auto"):
+    """Tentukan format tanggal file: 'dmy' (hari/bulan/tahun) atau 'mdy' (bulan/hari/tahun).
+
+    Skor = jumlah tanggal yang PASTI + jumlah baris ambigu yang hanya satu tafsirnya cocok dengan NIK.
+    Bila tidak ada petunjuk sama sekali dipakai 'dmy' (kebiasaan Indonesia).
+    """
+    pasti = {"dmy": 0, "mdy": 0}
+    dari_nik = {"dmy": 0, "mdy": 0}
+    for _, r in data:
+        t = tafsir_tanggal(r.get("TANGGAL LAHIR"))
+        if not t:
+            continue
+        if t[0] == "pasti" and t[2]:
+            pasti[t[2]] += 1
+        elif t[0] == "ambigu":
+            nik = re.sub(r"\D", "", bersih(r.get("NIK")))
+            cm, cd = cocok_nik(t[1], nik), cocok_nik(t[2], nik)
+            if cm and not cd:
+                dari_nik["mdy"] += 1
+            elif cd and not cm:
+                dari_nik["dmy"] += 1
+    skor = {k: pasti[k] + dari_nik[k] for k in pasti}
+    if paksa in ("dmy", "mdy"):
+        fmt, cara = paksa, "dipaksa lewat --format-tanggal"
+    elif skor["mdy"] > skor["dmy"]:
+        fmt, cara = "mdy", "terdeteksi otomatis"
+    elif skor["dmy"] > skor["mdy"]:
+        fmt, cara = "dmy", "terdeteksi otomatis"
+    else:
+        fmt, cara = "dmy", "tidak ada petunjuk, memakai bawaan hari/bulan/tahun"
+    campur = pasti["dmy"] > 0 and pasti["mdy"] > 0
+    return fmt, {"cara": cara, "pasti": pasti, "dari_nik": dari_nik, "campur": campur}
+
+
+def parse_tanggal(s, nik="", fmt="dmy"):
+    """Baca tanggal lahir. Baris ambigu: pilih tafsir yang cocok dengan NIK, bila tidak ada
+    yang cocok pakai format file (fmt)."""
+    t = tafsir_tanggal(s)
+    if not t:
+        return None
+    if t[0] == "pasti":
+        return t[1]
+    _, md, dm = t
+    cm, cd = cocok_nik(md, nik), cocok_nik(dm, nik)
+    if cd and not cm:
+        return dm
+    if cm and not cd:
+        return md
+    return md if fmt == "mdy" else dm
 
 
 def angka(s):
@@ -132,12 +263,31 @@ def baca_csv(path):
     return data
 
 
-def proses(path, out_dir, ketat_nik, tukar=True):
+def proses(path, out_dir, ketat_nik, tukar=True, format_tanggal="auto"):
     data = baca_csv(path)
+    fmt_tgl, info_fmt = deteksi_format(data, format_tanggal)
+    nama_fmt = {"dmy": "hari/bulan/tahun", "mdy": "bulan/hari/tahun"}[fmt_tgl]
     hasil, lap = [], []
+    lap.append({"BARIS_CSV": "-", "NIK": "", "NAMA": "", "LEVEL": "INFO", "KOLOM": "TANGGAL LAHIR",
+                "PESAN": f"format tanggal file: {nama_fmt} ({info_fmt['cara']}; tanggal pasti "
+                         f"hari/bulan={info_fmt['pasti']['dmy']}, bulan/hari={info_fmt['pasti']['mdy']}; "
+                         f"dari NIK hari/bulan={info_fmt['dari_nik']['dmy']}, bulan/hari={info_fmt['dari_nik']['mdy']})"})
+    if info_fmt["campur"]:
+        lap.append({"BARIS_CSV": "-", "NIK": "", "NAMA": "", "LEVEL": "WARNING", "KOLOM": "TANGGAL LAHIR",
+                    "PESAN": "format tanggal CAMPUR dalam satu file (ada hari/bulan dan bulan/hari yang pasti); "
+                             "baris ambigu ditentukan lewat NIK, periksa laporan"})
     nik_terlihat = {}
+    diabaikan = 0
 
     for no, r in data:
+        # baris yang kolom identitasnya kosong semua (sisa rumus/catatan di Excel): diabaikan, bukan ERROR
+        if not any(bersih(r.get(k)) for k in
+                   ("NIK", "NAMA", "KELAS", "SEKOLAH", "TANGGAL LAHIR", "JENIS KELAMIN")):
+            diabaikan += 1
+            lap.append({"BARIS_CSV": no, "NIK": "", "NAMA": "", "LEVEL": "INFO", "KOLOM": "-",
+                        "PESAN": "baris diabaikan: NIK, nama, kelas, sekolah, tanggal lahir, dan jenis kelamin kosong"})
+            continue
+
         pesan = []  # (level, kolom, teks)
 
         def add(level, kolom, teks):
@@ -174,9 +324,16 @@ def proses(path, out_dir, ketat_nik, tukar=True):
             add("ERROR", "JENIS KELAMIN", f"harus L/P: '{r.get('JENIS KELAMIN')}'")
 
         # tanggal lahir + cek silang dengan NIK
-        dob = parse_tanggal(r.get("TANGGAL LAHIR"))
+        dob = parse_tanggal(r.get("TANGGAL LAHIR"), nik, fmt_tgl)
         if not dob:
-            add("ERROR", "TANGGAL LAHIR", f"format tanggal tidak dikenali: '{r.get('TANGGAL LAHIR')}'")
+            dob = tanggal_dari_nik(nik)
+            if dob:
+                add("WARNING", "TANGGAL LAHIR",
+                    f"kosong/tidak dikenali ('{r.get('TANGGAL LAHIR')}'), diambil dari NIK: {dob:%d-%m-%Y}")
+                catatan_data.append("TGL_LAHIR_DARI_NIK")
+            else:
+                add("ERROR", "TANGGAL LAHIR",
+                    f"format tanggal tidak dikenali dan NIK tidak bisa dipakai: '{r.get('TANGGAL LAHIR')}'")
         if re.fullmatch(r"\d{16}", nik):
             dd, mm, yy = int(nik[6:8]), int(nik[8:10]), int(nik[10:12])
             nik_perempuan = dd > 40
@@ -339,10 +496,14 @@ def proses(path, out_dir, ketat_nik, tukar=True):
         w.writerows(lap)
 
     ok = sum(1 for h in hasil if h["PROSES"] == "YA")
+    print(f"Format tanggal   : {nama_fmt} ({info_fmt['cara']})"
+          + ("  [CAMPUR, cek laporan]" if info_fmt["campur"] else ""))
     print(f"Total baris      : {len(hasil)}")
     print(f"Siap diproses    : {ok}")
     print(f"Ditahan (ERROR)  : {len(hasil) - ok}")
+    print(f"Baris diabaikan  : {diabaikan} (kolom identitas kosong semua)")
     print(f"BB/TB ditukar    : {sum(1 for h in hasil if 'BB_TB_DITUKAR' in h['CATATAN_DATA'])} baris")
+    print(f"Tgl lahir dari NIK: {sum(1 for h in hasil if 'TGL_LAHIR_DARI_NIK' in h['CATATAN_DATA'])} baris")
     print(f"Perlu koreksi    : {sum(1 for h in hasil if h['PERLU_KOREKSI'])} baris (kolom PERLU_KOREKSI)")
     print(f"Jumlah catatan   : {len(lap)} (lihat laporan_warning.csv)")
     print(f"Hasil di folder  : {out.resolve()}")
@@ -354,5 +515,8 @@ if __name__ == "__main__":
     ap.add_argument("--out", default="hasil")
     ap.add_argument("--ketat-nik", action="store_true")
     ap.add_argument("--tanpa-tukar", action="store_true", help="matikan penukaran otomatis BB/TB")
+    ap.add_argument("--format-tanggal", choices=["auto", "dmy", "mdy"], default="auto",
+                    help="format tanggal lahir: auto (bawaan, dideteksi per file), dmy = hari/bulan/tahun, "
+                         "mdy = bulan/hari/tahun")
     a = ap.parse_args()
-    proses(a.csv, a.out, a.ketat_nik, not a.tanpa_tukar)
+    proses(a.csv, a.out, a.ketat_nik, not a.tanpa_tukar, a.format_tanggal)
